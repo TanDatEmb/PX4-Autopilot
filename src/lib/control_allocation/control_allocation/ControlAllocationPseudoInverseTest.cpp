@@ -160,6 +160,83 @@ constexpr Rotor kOctoX[] = {{0.46f, 0.19f, -0.05f}, {-0.46f, -0.19f, -0.05f}, {0
 	{-0.19f, 0.46f, -0.05f}
 };
 
+// rotors with declared axes (ax, ay, -1) normalized, as in ActuatorEffectivenessRotors; moment = ct * (p x a) - ct * km * a
+Matrix<float, 6, 16> tiltedRotors(const Rotor *rotors, const float (*tilt_xy)[2], int count, uint16_t stopped_mask = 0)
+{
+	constexpr float ct = 6.5f;
+	Matrix<float, 6, 16> effectiveness;
+	effectiveness.setZero();
+
+	for (int i = 0; i < count; i++) {
+		if (stopped_mask & (1u << i)) {
+			continue;
+		}
+
+		const Vector3f axis = Vector3f(tilt_xy[i][0], tilt_xy[i][1], -1.f).normalized();
+		const Vector3f position(rotors[i].px, rotors[i].py, 0.f);
+		const Vector3f moment = ct * position.cross(axis) - ct * rotors[i].km * axis;
+
+		for (int j = 0; j < 3; j++) {
+			effectiveness(j, i) = moment(j);
+			effectiveness(3 + j, i) = ct * axis(j);
+		}
+	}
+
+	// ControlAllocator::updateParams() clears every row whose entries are all <= 0.05 before the allocation sees it,
+	// so only matrices that survive this step are ones flight code can produce
+	for (int axis = 0; axis < 6; axis++) {
+		bool all_entries_small = true;
+
+		for (int i = 0; i < 16; i++) {
+			if (fabsf(effectiveness(axis, i)) > 0.05f) {
+				all_entries_small = false;
+			}
+		}
+
+		if (all_entries_small) {
+			effectiveness.row(axis) = 0.f;
+		}
+	}
+
+	return effectiveness;
+}
+
+// rotors canted alternately by cant_deg about the line from the centre to the rotor (as an intentional design)
+Matrix<float, 6, 16> tiltedCant(const Rotor *rotors, int count, float cant_deg)
+{
+	float tilt_xy[8][2];
+
+	for (int i = 0; i < count; i++) {
+		const float r = sqrtf(rotors[i].px * rotors[i].px + rotors[i].py * rotors[i].py);
+		const float sign = (i % 2 == 0) ? 1.f : -1.f;
+		const float t = tanf(cant_deg * static_cast<float>(M_PI) / 180.f) * sign;
+		// perpendicular to the arm
+		tilt_xy[i][0] = -rotors[i].py / r * t;
+		tilt_xy[i][1] = rotors[i].px / r * t;
+	}
+
+	return tiltedRotors(rotors, tilt_xy, count);
+}
+
+// declared axes tilted by about 0.8 to 1.2 deg in different directions (mounting errors, not a design); with a thrust
+// coefficient of 6.5 a row survives the 0.05 step of the control allocator from about 0.44 deg
+constexpr float kMountingError[8][2] = {
+	{0.0175f, -0.010f}, {-0.0075f, 0.015f}, {0.0125f, 0.0125f}, {-0.015f, -0.005f},
+	{0.005f, 0.0175f}, {-0.0125f, 0.0075f}, {0.010f, -0.015f}, {-0.0175f, -0.0125f}
+};
+
+void setRotor(Matrix<float, 6, 16> &effectiveness, int i, const Vector3f &position, const Vector3f &axis_direction, float thrust,
+	      float km)
+{
+	const Vector3f axis = axis_direction.normalized();
+	const Vector3f moment = thrust * position.cross(axis) - thrust * km * axis;
+
+	for (int j = 0; j < 3; j++) {
+		effectiveness(j, i) = moment(j);
+		effectiveness(3 + j, i) = thrust * axis(j);
+	}
+}
+
 } // namespace
 
 TEST(ControlAllocationPseudoInverseTest, DropDependentAxesKeepsIndependentGeometries)
@@ -264,4 +341,216 @@ TEST(ControlAllocationPseudoInverseTest, AllocatedControlAccountsForEffectivenes
 	method.setActuatorSetpoint(actuator_sp);
 
 	EXPECT_FLOAT_EQ(method.getAllocatedControl()(ControlAllocation::ROLL), 0.2f);
+}
+
+TEST(ControlAllocationPseudoInverseTest, MountingErrorOfQuadrotorKeepsYaw)
+{
+	// four rotors, rank 4: thrust z, roll, pitch and yaw are all controllable. The lateral rows are about 1% of the thrust
+	// row, not an axis the vehicle can use, and must not take the place of yaw
+	Matrix<float, 6, 16> effectiveness = tiltedRotors(kQuadX, kMountingError, 4);
+	const uint8_t dropped = ControlAllocationPseudoInverse::dropDependentAxes(effectiveness);
+
+	// exactly the two lateral axes go, nothing else
+	EXPECT_EQ(dropped, (1u << ControlAllocation::THRUST_X) | (1u << ControlAllocation::THRUST_Y));
+	EXPECT_NE(effectiveness.row(ControlAllocation::YAW).norm_squared(), 0.f);
+}
+
+TEST(ControlAllocationPseudoInverseTest, MountingErrorOfHexarotorWithOneMotorOutKeepsYaw)
+{
+	for (int stopped = 0; stopped < 6; stopped++) {
+		Matrix<float, 6, 16> effectiveness = tiltedRotors(kHexaX, kMountingError, 6, 1u << stopped);
+		const uint8_t dropped = ControlAllocationPseudoInverse::dropDependentAxes(effectiveness);
+		EXPECT_EQ(dropped & (1u << ControlAllocation::YAW), 0) << "motor " << stopped << " stopped";
+	}
+}
+
+TEST(ControlAllocationPseudoInverseTest, MountingErrorDoesNotChangeMixOfQuadrotor)
+{
+	// the mix of the tilted quad must stay close to the mix of the vertical quad (thrust z, roll, pitch columns;
+	// yaw is left out, its effectiveness really changes by the tilt of rotors on 1 m arms)
+	Vector<float, 16> actuator_trim;
+	Vector<float, 16> linearization_point;
+	ControlAllocationPseudoInverse vertical;
+	vertical.setEffectivenessMatrix(planarRotors(kQuadX, 4), actuator_trim, linearization_point, 4, false);
+	ControlAllocationPseudoInverse tilted;
+	tilted.setEffectivenessMatrix(tiltedRotors(kQuadX, kMountingError, 4), actuator_trim, linearization_point, 4,
+				      false);
+
+	const int axes[] = {ControlAllocation::ROLL, ControlAllocation::PITCH, ControlAllocation::THRUST_Z};
+
+	for (const int axis : axes) {
+		Vector<float, 6> control_sp;
+		control_sp(axis) = (axis == ControlAllocation::THRUST_Z) ? -1.f : 1.f;
+		vertical.setControlSetpoint(control_sp);
+		tilted.setControlSetpoint(control_sp);
+		vertical.allocate();
+		tilted.allocate();
+
+		for (int i = 0; i < 4; i++) {
+			EXPECT_NEAR(tilted.getActuatorSetpoint()(i), vertical.getActuatorSetpoint()(i),
+				    0.1f * fabsf(vertical.getActuatorSetpoint()(i)) + 1e-3f) << "axis " << axis << " actuator " << i;
+		}
+	}
+}
+
+TEST(ControlAllocationPseudoInverseTest, MountingErrorOfHealthyHexarotorKeepsGains)
+{
+	// six rotors tilted in different directions are formally six-axis, but the lateral force is about 1% of the thrust:
+	// the lateral rows must not be kept as axes and the thrust z, roll and pitch columns must stay close to the ones
+	// of vertical rotors (neither many times larger nor collapsed or of the wrong sign), with and without normalization
+	Matrix<float, 6, 16> tilted_effectiveness = tiltedRotors(kHexaX, kMountingError, 6);
+	Matrix<float, 6, 16> copy = tilted_effectiveness;
+	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(copy),
+		  (1u << ControlAllocation::THRUST_X) | (1u << ControlAllocation::THRUST_Y));
+
+	Vector<float, 16> actuator_trim;
+	Vector<float, 16> linearization_point;
+
+	for (const bool normalize : {false, true}) {
+		ControlAllocationPseudoInverse vertical;
+		vertical.setEffectivenessMatrix(planarRotors(kHexaX, 6), actuator_trim, linearization_point, 6, normalize);
+		ControlAllocationPseudoInverse tilted;
+		tilted.setEffectivenessMatrix(tilted_effectiveness, actuator_trim, linearization_point, 6, normalize);
+
+		const int axes[] = {ControlAllocation::ROLL, ControlAllocation::PITCH, ControlAllocation::THRUST_Z};
+
+		for (const int axis : axes) {
+			Vector<float, 6> control_sp;
+			control_sp(axis) = (axis == ControlAllocation::THRUST_Z) ? -1.f : 1.f;
+			vertical.setControlSetpoint(control_sp);
+			tilted.setControlSetpoint(control_sp);
+			vertical.allocate();
+			tilted.allocate();
+
+			for (int i = 0; i < 6; i++) {
+				EXPECT_NEAR(tilted.getActuatorSetpoint()(i), vertical.getActuatorSetpoint()(i),
+					    0.2f * vertical.getActuatorSetpoint().abs().max() + 1e-3f)
+						<< "axis " << axis << " actuator " << i << " normalize " << normalize;
+			}
+		}
+	}
+}
+
+TEST(ControlAllocationPseudoInverseTest, CantOfFourDegreesOnHexarotorDropsLateralAxes)
+{
+	// behaviour change, stated in the pull request: rotors canted alternately by 4 deg make about 7% of lateral
+	// thrust per rotor; before this change both lateral axes were kept (formally six-axis), now they are not
+	Matrix<float, 6, 16> effectiveness = tiltedCant(kHexaX, 6, 4.f);
+	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness),
+		  (1u << ControlAllocation::THRUST_X) | (1u << ControlAllocation::THRUST_Y));
+}
+
+TEST(ControlAllocationPseudoInverseTest, CantOfThirtyDegreesOnHexarotorKeepsLateralAxes)
+{
+	// a strong cant is a real six-axis design: unchanged (cants of about 8 to 12 deg lose only thrust y, see the pull request)
+	Matrix<float, 6, 16> effectiveness = tiltedCant(kHexaX, 6, 30.f);
+	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness), 0);
+}
+
+TEST(ControlAllocationPseudoInverseTest, SixAxisVehicleKeepsLateralThrust)
+{
+	// lateral thrust that is a real part of the vehicle: two rotors along x, two along y, four along -z
+	Matrix<float, 6, 16> effectiveness;
+	effectiveness.setZero();
+	const float axes[8][3] = {{1.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, -1.f, 0.f},
+		{0.f, 0.f, -1.f}, {0.f, 0.f, -1.f}, {0.f, 0.f, -1.f}, {0.f, 0.f, -1.f}
+	};
+	const float pos[8][3] = {{0.f, 0.f, 0.2f}, {0.f, 0.f, -0.2f}, {0.f, 0.f, 0.2f}, {0.f, 0.f, -0.2f},
+		{0.3f, 0.3f, 0.f}, {-0.3f, -0.3f, 0.f}, {0.3f, -0.3f, 0.f}, {-0.3f, 0.3f, 0.f}
+	};
+	const float km[8] = {0.05f, -0.05f, 0.05f, -0.05f, 0.05f, 0.05f, -0.05f, -0.05f};
+
+	for (int i = 0; i < 8; i++) {
+		const Vector3f a(axes[i][0], axes[i][1], axes[i][2]);
+		const Vector3f p(pos[i][0], pos[i][1], pos[i][2]);
+		const Vector3f moment = 6.5f * p.cross(a) - 6.5f * km[i] * a;
+
+		for (int j = 0; j < 3; j++) {
+			effectiveness(j, i) = moment(j);
+			effectiveness(3 + j, i) = 6.5f * a(j);
+		}
+	}
+
+	const Matrix<float, 6, 16> original = effectiveness;
+	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness), 0);
+	EXPECT_EQ(effectiveness, original);
+}
+
+TEST(ControlAllocationPseudoInverseTest, LateralThrustOnlyVehicleIsUnchanged)
+{
+	// no thrust z, roll or pitch: yaw and lateral thrust are the vehicle's axes, nothing is a compromise term
+	Matrix<float, 6, 16> effectiveness;
+	effectiveness.setZero();
+	const float yaw[4] = {0.3f, -0.3f, 0.3f, -0.3f};
+	const float fx[4] = {1.f, 1.f, 0.f, 0.f};
+	const float fy[4] = {0.f, 0.f, 1.f, 1.f};
+
+	for (int i = 0; i < 4; i++) {
+		effectiveness(ControlAllocation::YAW, i) = yaw[i];
+		effectiveness(ControlAllocation::THRUST_X, i) = 6.5f * fx[i] * 0.1f;
+		effectiveness(ControlAllocation::THRUST_Y, i) = 6.5f * fy[i] * 0.1f;
+	}
+
+	const Matrix<float, 6, 16> original = effectiveness;
+	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness), 0);
+	EXPECT_EQ(effectiveness, original);
+}
+
+TEST(ControlAllocationPseudoInverseTest, WeakPusherIsKept)
+{
+	// a pusher that is only 2.5% of the thrust of a lift rotor still is the only source of forward thrust:
+	// thrust x must stay an axis, with yaw and the lift axes
+	Matrix<float, 6, 16> effectiveness = planarRotors(kQuadX, 4);
+	effectiveness(ControlAllocation::THRUST_X, 4) = -0.025f * 6.5f;
+	const Matrix<float, 6, 16> original = effectiveness;
+	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness), 0);
+	EXPECT_EQ(effectiveness, original);
+}
+
+TEST(ControlAllocationPseudoInverseTest, WeakRotorsDoNotMakeLateralThrustAnAxis)
+{
+	// two strong rotors tilted by 0.6 deg and two weak untilted ones far out: the lateral rows are 1% of the thrust
+	// of the rotors that make them, and must not take the place of yaw
+	const float tilt = 0.0105f;
+	Matrix<float, 6, 16> effectiveness;
+	effectiveness.setZero();
+	setRotor(effectiveness, 0, Vector3f(0.183f, 0.185f, 0.f), Vector3f(tilt, -tilt, -1.f), 20.f, 0.016f);
+	setRotor(effectiveness, 1, Vector3f(0.009f, -0.129f, 0.f), Vector3f(-tilt, tilt, -1.f), 20.f, -0.016f);
+	setRotor(effectiveness, 2, Vector3f(-2.23f, -0.583f, 0.f), Vector3f(0.f, 0.f, -1.f), 0.25f, 0.016f);
+	setRotor(effectiveness, 3, Vector3f(-0.458f, -2.274f, 0.f), Vector3f(0.f, 0.f, -1.f), 0.25f, -0.016f);
+
+	const uint8_t dropped = ControlAllocationPseudoInverse::dropDependentAxes(effectiveness);
+	EXPECT_EQ(dropped & (1u << ControlAllocation::YAW), 0);
+	EXPECT_EQ(dropped & (1u << ControlAllocation::ROLL), 0);
+	EXPECT_EQ(dropped & (1u << ControlAllocation::PITCH), 0);
+	EXPECT_EQ(dropped & (1u << ControlAllocation::THRUST_Z), 0);
+}
+
+TEST(ControlAllocationPseudoInverseTest, FullStrengthPusherWithLongArmIsKept)
+{
+	// lift rotors on 0.2 m arms and a 20 N pusher 3.5 m above the center of mass: its pitch moment is large,
+	// but its force is all lateral thrust x, which only the pusher makes
+	Matrix<float, 6, 16> effectiveness;
+	effectiveness.setZero();
+	setRotor(effectiveness, 0, Vector3f(0.2f, 0.2f, 0.f), Vector3f(0.f, 0.f, -1.f), 20.f, 0.016f);
+	setRotor(effectiveness, 1, Vector3f(-0.2f, -0.2f, 0.f), Vector3f(0.f, 0.f, -1.f), 20.f, 0.016f);
+	setRotor(effectiveness, 2, Vector3f(0.2f, -0.2f, 0.f), Vector3f(0.f, 0.f, -1.f), 20.f, -0.016f);
+	setRotor(effectiveness, 3, Vector3f(-0.2f, 0.2f, 0.f), Vector3f(0.f, 0.f, -1.f), 20.f, -0.016f);
+	setRotor(effectiveness, 4, Vector3f(0.f, 0.f, -3.5f), Vector3f(1.f, 0.f, 0.f), 20.f, 0.f);
+
+	const Matrix<float, 6, 16> original = effectiveness;
+	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness), 0);
+	EXPECT_EQ(effectiveness, original);
+}
+
+TEST(ControlAllocationPseudoInverseTest, StandardVtolWithLiftRotorMountingErrorKeepsYawAndPusher)
+{
+	// quad lift rotors with a mounting error of about 1 deg and a pusher that makes 1% of the thrust of a lift rotor:
+	// forward thrust is the pusher's, it stays an axis; the lateral y row is only the mounting error and goes
+	Matrix<float, 6, 16> effectiveness = tiltedRotors(kQuadX, kMountingError, 4);
+	effectiveness(ControlAllocation::THRUST_X, 4) = -0.065f;
+	const uint8_t dropped = ControlAllocationPseudoInverse::dropDependentAxes(effectiveness);
+
+	EXPECT_EQ(dropped & (1u << ControlAllocation::YAW), 0);
+	EXPECT_EQ(dropped & (1u << ControlAllocation::THRUST_X), 0);
 }

@@ -207,6 +207,24 @@ ControlAllocationPseudoInverse::dropDependentAxes(matrix::Matrix<float, NUM_AXES
 	int num_accepted = 0;
 	uint8_t dropped = 0;
 
+	// Largest share (squared) of the thrust of one actuator that points along thrust x / y: 1 for an actuator along the
+	// axis, about sin^2(tilt) for a tilted rotor. Taken before any row is cleared. The unit row of a lateral axis cannot
+	// tell a pusher from a small mounting error of every rotor, this does. Actuators without thrust are skipped.
+	float lateral_share_squared_x = 0.f;
+	float lateral_share_squared_y = 0.f;
+
+	for (int i = 0; i < NUM_ACTUATORS; i++) {
+		const float fx = effectiveness(THRUST_X, i);
+		const float fy = effectiveness(THRUST_Y, i);
+		const float fz = effectiveness(THRUST_Z, i);
+		const float force_squared = fx * fx + fy * fy + fz * fz;
+
+		if (force_squared >= FLT_EPSILON) {
+			lateral_share_squared_x = fmaxf(lateral_share_squared_x, fx * fx / force_squared);
+			lateral_share_squared_y = fmaxf(lateral_share_squared_y, fy * fy / force_squared);
+		}
+	}
+
 	for (const ControlAxis axis : kPriority) {
 		const float norm_squared = effectiveness.row(axis).norm_squared();
 
@@ -233,7 +251,18 @@ ControlAllocationPseudoInverse::dropDependentAxes(matrix::Matrix<float, NUM_AXES
 
 		const float independence = 1.f - projected_norm_squared;
 
-		if (independence < kMinAxisIndependence) {
+		// a lateral axis has to be independent in direction (sin^2 of the angle to the higher-priority axes) and
+		// strong enough, so that yaw is not replaced by a lateral axis that only exists through a small tilt
+		float weighted_independence = independence;
+
+		if (axis == THRUST_X) {
+			weighted_independence *= lateral_share_squared_x;
+
+		} else if (axis == THRUST_Y) {
+			weighted_independence *= lateral_share_squared_y;
+		}
+
+		if (weighted_independence < kMinAxisIndependence) {
 			effectiveness.row(axis) = 0.f;
 			dropped |= static_cast<uint8_t>(1u << axis);
 

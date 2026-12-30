@@ -62,7 +62,8 @@ public:
 	/**
 	 * Zero the rows of axes that are (nearly) dependent on higher-priority axes
 	 * (thrust z, roll, pitch, thrust x, thrust y, yaw), making them explicitly unachievable
-	 * instead of inverting a near-singular matrix.
+	 * instead of inverting a near-singular matrix. Thrust x and y must also be real lateral thrust of at least
+	 * one actuator (see kMinAxisIndependence), a unit row alone cannot tell a tiny tilt of every rotor from a pusher.
 	 *
 	 * @return bitmask over ControlAxis of the dropped axes
 	 */
@@ -85,6 +86,8 @@ private:
 	 * Minimum independence for a control axis to be kept: squared norm of the unit axis row
 	 * after removing its projection onto the higher-priority axes (sin^2 of the angle to their
 	 * span, unit-free). 1e-2 (~5.7 deg) bounds the pseudo-inverse gain along the axis to ~10x.
+	 * For thrust x and y the independence is also multiplied by the squared share of the thrust of the
+	 * strongest actuator that points along the axis, so a small tilt of the rotors does not count as an axis.
 	 */
 	static constexpr float kMinAxisIndependence = 1e-2f;
 
