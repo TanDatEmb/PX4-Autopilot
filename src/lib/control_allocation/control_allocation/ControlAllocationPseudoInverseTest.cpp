@@ -182,7 +182,7 @@ Matrix<float, 6, 16> tiltedRotors(const Rotor *rotors, const float (*tilt_xy)[2]
 		}
 	}
 
-	// ControlAllocator::updateParams() clears every row whose entries are all <= 0.05 before the allocation sees it,
+	// ControlAllocator::update_effectiveness_matrix_if_needed() clears every row whose entries are all <= 0.05 before the allocation sees it,
 	// so only matrices that survive this step are ones flight code can produce
 	for (int axis = 0; axis < 6; axis++) {
 		bool all_entries_small = true;
@@ -201,14 +201,15 @@ Matrix<float, 6, 16> tiltedRotors(const Rotor *rotors, const float (*tilt_xy)[2]
 	return effectiveness;
 }
 
-// rotors canted alternately by cant_deg about the line from the centre to the rotor (as an intentional design)
+// rotors canted by cant_deg about the line from the center to the rotor, to the side that adds to the yaw torque of the
+// rotor drag (as an intentional design)
 Matrix<float, 6, 16> tiltedCant(const Rotor *rotors, int count, float cant_deg)
 {
 	float tilt_xy[8][2];
 
 	for (int i = 0; i < count; i++) {
 		const float r = sqrtf(rotors[i].px * rotors[i].px + rotors[i].py * rotors[i].py);
-		const float sign = (i % 2 == 0) ? 1.f : -1.f;
+		const float sign = (rotors[i].km > 0.f) ? 1.f : -1.f;
 		const float t = tanf(cant_deg * static_cast<float>(M_PI) / 180.f) * sign;
 		// perpendicular to the arm
 		tilt_xy[i][0] = -rotors[i].py / r * t;
@@ -355,6 +356,21 @@ TEST(ControlAllocationPseudoInverseTest, MountingErrorOfQuadrotorKeepsYaw)
 	EXPECT_NE(effectiveness.row(ControlAllocation::YAW).norm_squared(), 0.f);
 }
 
+TEST(ControlAllocationPseudoInverseTest, CantedQuadrotorWithUnevenArmsKeepsYaw)
+{
+	// a design without any mounting error: rotors canted to add yaw torque, front arms wider than the rear ones. Thrust y
+	// is independent of thrust z, roll and pitch on this frame, but weak, and must not take the place of yaw
+	constexpr Rotor uneven_quad[] = {{0.15f, 0.30f, 0.016f}, {-0.25f, -0.22f, 0.016f}, {0.15f, -0.30f, -0.016f},
+		{-0.25f, 0.22f, -0.016f}
+	};
+
+	for (const float cant_deg : {3.f, 5.f, 8.f, 12.f}) {
+		Matrix<float, 6, 16> effectiveness = tiltedCant(uneven_quad, 4, cant_deg);
+		EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness),
+			  (1u << ControlAllocation::THRUST_X) | (1u << ControlAllocation::THRUST_Y)) << "cant " << cant_deg;
+	}
+}
+
 TEST(ControlAllocationPseudoInverseTest, MountingErrorOfHexarotorWithOneMotorOutKeepsYaw)
 {
 	for (int stopped = 0; stopped < 6; stopped++) {
@@ -433,7 +449,7 @@ TEST(ControlAllocationPseudoInverseTest, MountingErrorOfHealthyHexarotorKeepsGai
 
 TEST(ControlAllocationPseudoInverseTest, CantOfFourDegreesOnHexarotorDropsLateralAxes)
 {
-	// behaviour change, stated in the pull request: rotors canted alternately by 4 deg make about 7% of lateral
+	// behaviour change, stated in the pull request: rotors canted by 4 deg make about 7% of lateral
 	// thrust per rotor; before this change both lateral axes were kept (formally six-axis), now they are not
 	Matrix<float, 6, 16> effectiveness = tiltedCant(kHexaX, 6, 4.f);
 	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness),
@@ -442,7 +458,7 @@ TEST(ControlAllocationPseudoInverseTest, CantOfFourDegreesOnHexarotorDropsLatera
 
 TEST(ControlAllocationPseudoInverseTest, CantOfThirtyDegreesOnHexarotorKeepsLateralAxes)
 {
-	// a strong cant is a real six-axis design: unchanged (cants of about 8 to 12 deg lose only thrust y, see the pull request)
+	// a strong cant is a real six-axis design: unchanged (as from a cant of about 7 deg)
 	Matrix<float, 6, 16> effectiveness = tiltedCant(kHexaX, 6, 30.f);
 	EXPECT_EQ(ControlAllocationPseudoInverse::dropDependentAxes(effectiveness), 0);
 }
